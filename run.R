@@ -17,6 +17,7 @@ suppressPackageStartupMessages({
 
 # arg parsing
 source("src/common/cli.R")
+source("src/mixed_genotype.R")
 p <- arg_parser("raw data_download module")
 p <- add_base_args(p) # --output_dir, --name
 p <- add_argument(p, "--dataset_name", type = "character", help = "which dataset collection to download")
@@ -24,6 +25,8 @@ p <- add_argument(p, "--batch_var", type = "character", help = "batch column nam
 p <- add_argument(p, "--sample_var", type = "character", help = "sample column name")
 p <- add_argument(p, "--tenx_assay", type = "character", help = "10x assay type (e.g., polyA or flex)")
 p <- add_argument(p, "--labels_var", type = "character", help = "cell type / ground-truth labels column name")
+p <- add_argument(p, "--pools", type = "character", default = NA,
+  help = "comma-separated subset of pools to download (janssen_kidney_2023 only; default: all)")
 args <- parse_args(p, argv = strip_output_args())
 
 # handle null values
@@ -304,6 +307,57 @@ main <- function() {
       cleanup_paths = c(dl$h5_path, probe_bcs_lu_path, samples$pool_lu_path),
       pool_lookup = pool_lu
     )
+
+  } else if (args$dataset_name == "janssen_kidney_2023") {
+
+    # Janssen et al. 2023 (doi:10.1186/s13059-023-02978-x): mouse kidney cells
+    # from 3 inbred strains (C57BL/6, 129S1/SvImJ, CAST/EiJ) pooled per 10x
+    # channel; 3 scRNA-seq + 2 snRNA-seq experiments. Zenodo v3 ships the
+    # CellRanger outputs plus cellsnp-lite and vireo outputs, so no remapping.
+    zenodo_url <- Sys.getenv("JANSSEN_ZENODO_URL", "https://zenodo.org/records/20030125/files/")
+    pools <- c("rep1", "rep2", "rep3", "nuc2", "nuc3")
+    if (!is.null(args$pools) && !is.na(args$pools) && nzchar(args$pools)) {
+      pools <- strsplit(args$pools, ",")[[1]]
+    }
+
+    download_and_unzip <- function(archive, exdir) {
+      url <- sprintf("%s%s?download=1", zenodo_url, archive)
+      zip_path <- file.path(args$output_dir, archive)
+      if (startsWith(zenodo_url, "file://")) {
+        file.copy(sub("^file://", "", file.path(zenodo_url, archive)), zip_path)
+      } else {
+        cat(sprintf("  downloading %s\n", url))
+        options(timeout = max(3600, getOption("timeout")))
+        download.file(url, zip_path, mode = "wb", quiet = TRUE)
+      }
+      cat(sprintf("  wrote: %s (%.1f MB)\n", zip_path, file.size(zip_path) / 1e6))
+      dir.create(exdir, showWarnings = FALSE, recursive = TRUE)
+      unzip(zip_path, exdir = exdir)
+      file.remove(zip_path)
+      exdir
+    }
+
+    gt_root <- download_and_unzip("genotyping.zip", file.path(args$output_dir, "_genotyping"))
+
+    for (pool_name in pools) {
+      cat(sprintf("  --- pool: %s ---\n", pool_name))
+      pool_dir <- file.path(args$output_dir, pool_name)
+      dir.create(pool_dir, showWarnings = FALSE, recursive = TRUE)
+
+      cr_root <- download_and_unzip(paste0(pool_name, ".zip"),
+        file.path(args$output_dir, paste0("_", pool_name)))
+      sce <- read_10x_h5(find_one(cr_root, "raw_feature_bc_matrix.h5", allow_gz = FALSE))
+      rowData(sce)$species <- "mouse"
+      colData(sce)$species <- "mouse"
+
+      # rename to pool_id:barcode *before* adding the SNP matrices (renaming an
+      # SCE that already has reducedDims leaves the assay's dimnames stale)
+      sce <- set_pool_id(sce, pool_name)
+      res <- build_mixed_genotype_pool(sce, gt_root, pool_name)
+      write_genotype_pool_outputs(res$sce, pool_dir, pool_name, res$snp_info, res$pool_lookup)
+      unlink(cr_root, recursive = TRUE)
+    }
+    unlink(gt_root, recursive = TRUE)
 
   }
 
