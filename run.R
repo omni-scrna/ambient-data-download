@@ -350,11 +350,11 @@ main <- function() {
       rowData(sce)$species <- "mouse"
       colData(sce)$species <- "mouse"
 
-      # rename to pool_id:barcode *before* adding the SNP matrices (renaming an
-      # SCE that already has reducedDims leaves the assay's dimnames stale)
+      # rename to pool_id:barcode first: uns['genotype']$barcodes uses the final names
       sce <- set_pool_id(sce, pool_name)
       res <- build_mixed_genotype_pool(sce, gt_root, pool_name)
-      write_genotype_pool_outputs(res$sce, pool_dir, pool_name, res$snp_info, res$pool_lookup)
+      write_genotype_pool_outputs(res$sce, pool_dir, pool_name, res$snp_info,
+        res$pool_lookup, res$genotype)
       unlink(cr_root, recursive = TRUE)
     }
     unlink(gt_root, recursive = TRUE)

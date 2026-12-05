@@ -10,10 +10,13 @@
 #       genotyping/{pool}/vireo/vireo_out/donor_ids.tsv (strain per barcode),
 #       genotyping/{pool}/vireo/vireo_ref.vcf (strain genotypes at those SNPs)
 #
-# cellsnp-lite was run on the top 75k barcodes only, so AD/DP/OTH cover a
-# subset of the raw droplets. They are stored for *every* raw barcode
-# (cells x SNPs, zero rows for barcodes that were not genotyped) so that
-# .obsm lines up with .X; colData$genotyped marks the barcodes that were.
+# cellsnp-lite was run on the top 75k barcodes only. Their allele counts are
+# stored in uns['genotype'] = {AD, DP, OTH, barcodes}: genotyped barcodes x
+# SNPs, sparse, row i = barcodes[i] (the h5ad obs name), column j = row j of
+# uns['snp_info']. colData$genotyped marks those barcodes in obs.
+# Not in obsm: anndataR turns every obsm matrix into a dense reducedDim when an
+# R module reads the h5ad as a SingleCellExperiment, which for millions of raw
+# droplets x tens of thousands of SNPs cannot be allocated. uns stays sparse.
 #
 # Files are located by name inside the extracted archives rather than by a
 # fixed path, so small layout differences between record versions don't
@@ -132,15 +135,12 @@ match_strain_genotypes <- function(cs_snps, ref_vcf_path) {
   list(info = info, keep = same_alleles, strains = short_strain(ref$samples))
 }
 
-# Put a SNPs x genotyped-barcodes matrix into cells x SNPs rows of the full
-# raw barcode set (rows of barcodes that were not genotyped stay zero).
-expand_to_raw <- function(M, row_idx, n_raw) {
-  M <- as(M, "TsparseMatrix")     # i = SNP, j = barcode (0-based)
-  keep <- !is.na(row_idx[M@j + 1])
-  sparseMatrix(
-    i = row_idx[M@j[keep] + 1], j = M@i[keep] + 1, x = as.numeric(M@x[keep]),
-    dims = c(n_raw, nrow(M))
-  )
+# SNPs x genotyped-barcodes -> matched-barcodes x SNPs (sparse, no dimnames).
+to_cells_by_snps <- function(M, matched) {
+  X <- t(M[, matched, drop = FALSE])
+  X <- as(X, "CsparseMatrix")
+  dimnames(X) <- NULL
+  X
 }
 
 # Build the per-pool SCE for one mixed-genotype pool.
@@ -172,15 +172,13 @@ build_mixed_genotype_pool <- function(sce, gt_root, pool) {
     length(row_idx), n_unmatched))
   if (n_unmatched == length(row_idx)) stop("no genotyped barcode matches the raw matrix")
 
-  to_obsm <- function(M) {
-    X <- expand_to_raw(M, row_idx, ncol(sce))
-    # column names can't be stored in obsm; column j is row j of uns$snp_info
-    dimnames(X) <- list(colnames(sce), NULL)
-    X
-  }
-  reducedDim(sce, "AD") <- to_obsm(AD)
-  reducedDim(sce, "DP") <- to_obsm(DP)
-  if (!is.null(OTH)) reducedDim(sce, "OTH") <- to_obsm(OTH)
+  matched <- which(!is.na(row_idx))
+  genotype <- list(
+    AD = to_cells_by_snps(AD, matched),
+    DP = to_cells_by_snps(DP, matched),
+    barcodes = colnames(sce)[row_idx[matched]]
+  )
+  if (!is.null(OTH)) genotype$OTH <- to_cells_by_snps(OTH, matched)
   colData(sce)$genotyped <- seq_len(ncol(sce)) %in% row_idx
 
   # the authors' vireo assignment, kept for comparison with our DEMUX run
@@ -200,25 +198,25 @@ build_mixed_genotype_pool <- function(sce, gt_root, pool) {
     strain = g$strains
   )
 
-  list(sce = sce, snp_info = as.data.frame(info), pool_lookup = pool_lookup)
+  list(sce = sce, snp_info = as.data.frame(info), pool_lookup = pool_lookup,
+    genotype = genotype)
 }
 
-# Write the per-pool h5ad with AD/DP/OTH in obsm and SNP info in uns.
-write_genotype_pool_outputs <- function(sce, pool_dir, pool_id, snp_info, pool_lookup) {
+# Write the per-pool h5ad: counts in X, allele counts + SNP info in uns.
+write_genotype_pool_outputs <- function(sce, pool_dir, pool_id, snp_info, pool_lookup, genotype) {
   cat(sprintf("  %s: %d barcodes x %d features, %d SNPs\n",
     pool_id, ncol(sce), nrow(sce), nrow(snp_info)))
-  # colnames<- doesn't always reach the assay's own dimnames; with obsm present
-  # anndataR checks them, so sync them explicitly
+  # colnames<- doesn't always reach the assay's own dimnames; anndataR checks
+  # them, so sync them explicitly
   m <- counts(sce, withDimnames = FALSE)
   dimnames(m) <- dimnames(sce)
   assay(sce, "counts", withDimnames = FALSE) <- m
   metadata(sce)$snp_info <- snp_info
   metadata(sce)$pool_lookup <- as.data.frame(pool_lookup)
-  obsm <- intersect(c("AD", "DP", "OTH"), reducedDimNames(sce))
+  metadata(sce)$genotype <- genotype
   out_path <- file.path(pool_dir, "raw.h5ad")
   write_h5ad(sce, out_path,
     x_mapping = "counts",
-    obsm_mapping = setNames(obsm, obsm),
-    uns_mapping = c(snp_info = "snp_info", pool_lookup = "pool_lookup"))
+    uns_mapping = c(snp_info = "snp_info", pool_lookup = "pool_lookup", genotype = "genotype"))
   cat(sprintf("  wrote: %s\n", out_path))
 }
