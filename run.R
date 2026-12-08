@@ -87,17 +87,22 @@ set_pool_id <- function(sce, pool_id) {
   sce
 }
 
-# Write the final per-pool h5ad
-write_pool_outputs <- function(sce, pool_dir, pool_id, cleanup_paths, pool_lookup = NULL) {
+# Write the final per-pool h5ad. `extra_uns` is an optional named list of
+# further uns entries (e.g. the allele counts of a genotype dataset).
+write_pool_outputs <- function(sce, pool_dir, pool_id, cleanup_paths, pool_lookup = NULL,
+                               extra_uns = NULL) {
   cat(sprintf("  %s: %d barcodes x %d features\n", pool_id, ncol(sce), nrow(sce)))
-  for (path in cleanup_paths) file.remove(path)
+  for (path in cleanup_paths) unlink(path, recursive = TRUE)
+
+  uns <- extra_uns
+  if (!is.null(pool_lookup)) uns <- c(list(pool_lookup = pool_lookup), uns)
 
   out_path <- file.path(pool_dir, "raw.h5ad")
-  if (is.null(pool_lookup)) {
+  if (length(uns) == 0) {
     write_h5ad(sce, out_path, x_mapping = "counts")
   } else {
-    metadata(sce)$pool_lookup <- pool_lookup
-    write_h5ad(sce, out_path, x_mapping = "counts", uns_mapping = c(pool_lookup = "pool_lookup"))
+    for (k in names(uns)) metadata(sce)[[k]] <- uns[[k]]
+    write_h5ad(sce, out_path, x_mapping = "counts", uns_mapping = setNames(names(uns), names(uns)))
   }
   cat(sprintf("  wrote: %s\n", out_path))
 }
@@ -314,7 +319,7 @@ main <- function() {
     # from 3 inbred strains (C57BL/6, 129S1/SvImJ, CAST/EiJ) pooled per 10x
     # channel; 3 scRNA-seq + 2 snRNA-seq experiments. Zenodo v3 ships the
     # CellRanger outputs plus cellsnp-lite and vireo outputs, so no remapping.
-    zenodo_url <- Sys.getenv("JANSSEN_ZENODO_URL", "https://zenodo.org/records/20030125/files/")
+    zenodo_url <- "https://zenodo.org/records/20030125/files/"
     pools <- c("rep1", "rep2", "rep3", "nuc2", "nuc3")
     if (!is.null(args$pools) && !is.na(args$pools) && nzchar(args$pools)) {
       pools <- strsplit(args$pools, ",")[[1]]
@@ -323,13 +328,9 @@ main <- function() {
     download_and_unzip <- function(archive, exdir) {
       url <- sprintf("%s%s?download=1", zenodo_url, archive)
       zip_path <- file.path(args$output_dir, archive)
-      if (startsWith(zenodo_url, "file://")) {
-        file.copy(sub("^file://", "", file.path(zenodo_url, archive)), zip_path)
-      } else {
-        cat(sprintf("  downloading %s\n", url))
-        options(timeout = max(3600, getOption("timeout")))
-        download.file(url, zip_path, mode = "wb", quiet = TRUE)
-      }
+      cat(sprintf("  downloading %s\n", url))
+      options(timeout = max(3600, getOption("timeout")))
+      download.file(url, zip_path, mode = "wb", quiet = TRUE)
       cat(sprintf("  wrote: %s (%.1f MB)\n", zip_path, file.size(zip_path) / 1e6))
       dir.create(exdir, showWarnings = FALSE, recursive = TRUE)
       unzip(zip_path, exdir = exdir)
@@ -352,10 +353,17 @@ main <- function() {
 
       # rename to pool_id:barcode first: uns['genotype']$barcodes uses the final names
       sce <- set_pool_id(sce, pool_name)
-      res <- build_mixed_genotype_pool(sce, gt_root, pool_name)
-      write_genotype_pool_outputs(res$sce, pool_dir, pool_name, res$snp_info,
-        res$pool_lookup, res$genotype)
-      unlink(cr_root, recursive = TRUE)
+
+      # allele counts + strain genotypes (adds colData genotyped / strain_published)
+      gt <- read_mixed_genotype(sce, gt_root, pool_name)
+      sce <- gt$sce
+      # store counts again so the matrix carries the pool_id:barcode names (as for flex)
+      counts(sce) <- counts(sce)
+
+      write_pool_outputs(sce, pool_dir, pool_name,
+        cleanup_paths = cr_root,
+        pool_lookup = gt$pool_lookup,
+        extra_uns = list(snp_info = gt$snp_info, genotype = gt$genotype))
     }
     unlink(gt_root, recursive = TRUE)
 

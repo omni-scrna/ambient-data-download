@@ -1,14 +1,18 @@
-# Helpers for the mixed-genotype dataset (Janssen et al. 2023, mouse kidney,
-# three inbred strains pooled per 10x channel).
+# Genotype parsing for mixed-genotype pools: cells from several inbred strains
+# (or donors) pooled in one 10x channel, with a genotype VCF per strain.
 #
-# The authors' Zenodo record ships, per experiment ("pool"):
-#   - the CellRanger outputs (raw_feature_bc_matrix.h5, ...) in {pool}.zip
-#   - cellsnp-lite outputs in genotyping.zip:
-#       genotyping/{pool}/cellSNP/cellSNP.tag.{AD,DP,OTH}.mtx (SNPs x barcodes),
-#       cellSNP.samples.tsv (barcodes), cellSNP.base.vcf[.gz] (SNPs)
-#   - vireo outputs in genotyping.zip:
-#       genotyping/{pool}/vireo/vireo_out/donor_ids.tsv (strain per barcode),
-#       genotyping/{pool}/vireo/vireo_ref.vcf (strain genotypes at those SNPs)
+# General (any such dataset): reading cellsnp-lite output (AD/DP/OTH + SNP VCF)
+# and a strain/donor genotype VCF, matching SNPs and barcodes, and storing the
+# allele counts in uns. Janssen-specific (Janssen et al. 2023, mouse kidney,
+# BL6 / SvImJ / CAST): the strain-name map STRAIN_NAMES and the authors' vireo
+# labels (donor_ids.tsv -> obs strain_published). A new genotype dataset needs
+# its own name map; strain_published is simply NA if no donor_ids.tsv exists.
+#
+# Expected files (per pool, located by name, so layout changes don't matter):
+#   cellSNP.tag.{AD,DP,OTH}.mtx (SNPs x barcodes), cellSNP.samples.tsv,
+#   cellSNP.base.vcf[.gz]        -- cellsnp-lite output
+#   vireo_ref.vcf                -- genotype of each strain at those SNPs
+#   donor_ids.tsv (optional)     -- published assignment
 #
 # cellsnp-lite was run on the top 75k barcodes only. Their allele counts are
 # stored in uns['genotype'] = {AD, DP, OTH, barcodes}: genotyped barcodes x
@@ -17,10 +21,6 @@
 # Not in obsm: anndataR turns every obsm matrix into a dense reducedDim when an
 # R module reads the h5ad as a SingleCellExperiment, which for millions of raw
 # droplets x tens of thousands of SNPs cannot be allocated. uns stays sparse.
-#
-# Files are located by name inside the extracted archives rather than by a
-# fixed path, so small layout differences between record versions don't
-# break the module.
 
 # VCF sample name -> short strain name used everywhere downstream
 STRAIN_NAMES <- c(
@@ -143,10 +143,12 @@ to_cells_by_snps <- function(M, matched) {
   X
 }
 
-# Build the per-pool SCE for one mixed-genotype pool.
-#   sce:       raw droplets (read_10x_h5), colnames = raw barcodes
+# Read the genotype data of one pool and match it to the raw droplets.
+#   sce:       raw droplets, colnames = final "pool_id:barcode" names
 #   gt_root:   extracted genotyping archive
-build_mixed_genotype_pool <- function(sce, gt_root, pool) {
+# Returns the sce (with colData genotyped, strain_published) plus the uns
+# entries pool_lookup, snp_info and genotype for write_pool_outputs().
+read_mixed_genotype <- function(sce, gt_root, pool) {
   cs <- read_cellsnp(gt_root, pool)
   ref_path <- find_one(gt_root, "vireo_ref.vcf", pool)
   g <- match_strain_genotypes(cs$snps, ref_path)
@@ -200,23 +202,4 @@ build_mixed_genotype_pool <- function(sce, gt_root, pool) {
 
   list(sce = sce, snp_info = as.data.frame(info), pool_lookup = pool_lookup,
     genotype = genotype)
-}
-
-# Write the per-pool h5ad: counts in X, allele counts + SNP info in uns.
-write_genotype_pool_outputs <- function(sce, pool_dir, pool_id, snp_info, pool_lookup, genotype) {
-  cat(sprintf("  %s: %d barcodes x %d features, %d SNPs\n",
-    pool_id, ncol(sce), nrow(sce), nrow(snp_info)))
-  # colnames<- doesn't always reach the assay's own dimnames; anndataR checks
-  # them, so sync them explicitly
-  m <- counts(sce, withDimnames = FALSE)
-  dimnames(m) <- dimnames(sce)
-  assay(sce, "counts", withDimnames = FALSE) <- m
-  metadata(sce)$snp_info <- snp_info
-  metadata(sce)$pool_lookup <- as.data.frame(pool_lookup)
-  metadata(sce)$genotype <- genotype
-  out_path <- file.path(pool_dir, "raw.h5ad")
-  write_h5ad(sce, out_path,
-    x_mapping = "counts",
-    uns_mapping = c(snp_info = "snp_info", pool_lookup = "pool_lookup", genotype = "genotype"))
-  cat(sprintf("  wrote: %s\n", out_path))
 }
