@@ -17,6 +17,7 @@ suppressPackageStartupMessages({
 
 # arg parsing
 source("src/common/cli.R")
+source("src/mixed_genotype.R")
 p <- arg_parser("raw data_download module")
 p <- add_base_args(p) # --output_dir, --name
 p <- add_argument(p, "--dataset_name", type = "character", help = "which dataset collection to download")
@@ -24,6 +25,8 @@ p <- add_argument(p, "--batch_var", type = "character", help = "batch column nam
 p <- add_argument(p, "--sample_var", type = "character", help = "sample column name")
 p <- add_argument(p, "--tenx_assay", type = "character", help = "10x assay type (e.g., polyA or flex)")
 p <- add_argument(p, "--labels_var", type = "character", help = "cell type / ground-truth labels column name")
+p <- add_argument(p, "--pools", type = "character", default = NA,
+  help = "comma-separated subset of pools to download (janssen_kidney_2023 only; default: all)")
 args <- parse_args(p, argv = strip_output_args())
 
 # handle null values
@@ -84,17 +87,22 @@ set_pool_id <- function(sce, pool_id) {
   sce
 }
 
-# Write the final per-pool h5ad
-write_pool_outputs <- function(sce, pool_dir, pool_id, cleanup_paths, pool_lookup = NULL) {
+# Write the final per-pool h5ad. `extra_uns` is an optional named list of
+# further uns entries (e.g. the allele counts of a genotype dataset).
+write_pool_outputs <- function(sce, pool_dir, pool_id, cleanup_paths, pool_lookup = NULL,
+                               extra_uns = NULL) {
   cat(sprintf("  %s: %d barcodes x %d features\n", pool_id, ncol(sce), nrow(sce)))
-  for (path in cleanup_paths) file.remove(path)
+  for (path in cleanup_paths) unlink(path, recursive = TRUE)
+
+  uns <- extra_uns
+  if (!is.null(pool_lookup)) uns <- c(list(pool_lookup = pool_lookup), uns)
 
   out_path <- file.path(pool_dir, "raw.h5ad")
-  if (is.null(pool_lookup)) {
+  if (length(uns) == 0) {
     write_h5ad(sce, out_path, x_mapping = "counts")
   } else {
-    metadata(sce)$pool_lookup <- pool_lookup
-    write_h5ad(sce, out_path, x_mapping = "counts", uns_mapping = c(pool_lookup = "pool_lookup"))
+    for (k in names(uns)) metadata(sce)[[k]] <- uns[[k]]
+    write_h5ad(sce, out_path, x_mapping = "counts", uns_mapping = setNames(names(uns), names(uns)))
   }
   cat(sprintf("  wrote: %s\n", out_path))
 }
@@ -304,6 +312,60 @@ main <- function() {
       cleanup_paths = c(dl$h5_path, probe_bcs_lu_path, samples$pool_lu_path),
       pool_lookup = pool_lu
     )
+
+  } else if (args$dataset_name == "janssen_kidney_2023") {
+
+    # Janssen et al. 2023 (doi:10.1186/s13059-023-02978-x): mouse kidney cells
+    # from 3 inbred strains (C57BL/6, 129S1/SvImJ, CAST/EiJ) pooled per 10x
+    # channel; 3 scRNA-seq + 2 snRNA-seq experiments. Zenodo v3 ships the
+    # CellRanger outputs plus cellsnp-lite and vireo outputs, so no remapping.
+    zenodo_url <- "https://zenodo.org/records/20030125/files/"
+    pools <- c("rep1", "rep2", "rep3", "nuc2", "nuc3")
+    if (!is.null(args$pools) && !is.na(args$pools) && nzchar(args$pools)) {
+      pools <- strsplit(args$pools, ",")[[1]]
+    }
+
+    download_and_unzip <- function(archive, exdir) {
+      url <- sprintf("%s%s?download=1", zenodo_url, archive)
+      zip_path <- file.path(args$output_dir, archive)
+      cat(sprintf("  downloading %s\n", url))
+      options(timeout = max(3600, getOption("timeout")))
+      download.file(url, zip_path, mode = "wb", quiet = TRUE)
+      cat(sprintf("  wrote: %s (%.1f MB)\n", zip_path, file.size(zip_path) / 1e6))
+      dir.create(exdir, showWarnings = FALSE, recursive = TRUE)
+      unzip(zip_path, exdir = exdir)
+      file.remove(zip_path)
+      exdir
+    }
+
+    gt_root <- download_and_unzip("genotyping.zip", file.path(args$output_dir, "_genotyping"))
+
+    for (pool_name in pools) {
+      cat(sprintf("  --- pool: %s ---\n", pool_name))
+      pool_dir <- file.path(args$output_dir, pool_name)
+      dir.create(pool_dir, showWarnings = FALSE, recursive = TRUE)
+
+      cr_root <- download_and_unzip(paste0(pool_name, ".zip"),
+        file.path(args$output_dir, paste0("_", pool_name)))
+      sce <- read_10x_h5(find_one(cr_root, "raw_feature_bc_matrix.h5", allow_gz = FALSE))
+      rowData(sce)$species <- "mouse"
+      colData(sce)$species <- "mouse"
+
+      # rename to pool_id:barcode first: uns['genotype']$barcodes uses the final names
+      sce <- set_pool_id(sce, pool_name)
+
+      # allele counts + strain genotypes (adds colData genotyped / strain_published)
+      gt <- read_mixed_genotype(sce, gt_root, pool_name)
+      sce <- gt$sce
+      # store counts again so the matrix carries the pool_id:barcode names (as for flex)
+      counts(sce) <- counts(sce)
+
+      write_pool_outputs(sce, pool_dir, pool_name,
+        cleanup_paths = cr_root,
+        pool_lookup = gt$pool_lookup,
+        extra_uns = list(snp_info = gt$snp_info, genotype = gt$genotype))
+    }
+    unlink(gt_root, recursive = TRUE)
 
   }
 
