@@ -159,12 +159,6 @@ read_mixed_genotype <- function(sce, gt_root, pool) {
   OTH <- if (is.null(cs$OTH)) NULL else cs$OTH[g$keep, , drop = FALSE]
   info <- g$info[g$keep]
 
-  # pseudobulk ALT fraction over all genotyped barcodes (cells + empty droplets);
-  # this is the "contaminating allele fraction" basis of the genotype metric
-  dp_total <- rowSums(DP)
-  info[, dp_total := dp_total]
-  info[, alt_frac_all := ifelse(dp_total > 0, rowSums(AD) / dp_total, NA_real_)]
-
   # align genotyped barcodes with raw barcodes
   raw_bc <- strip_bc_suffix(colnames(sce))
   if (anyDuplicated(raw_bc)) stop("raw barcodes are not unique after removing the -N suffix")
